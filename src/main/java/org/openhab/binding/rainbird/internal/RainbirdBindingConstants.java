@@ -17,13 +17,11 @@ public final class RainbirdBindingConstants {
     // -----------------------------------------------------------------------
     public static final String BINDING_ID = "rainbird";
 
-    // Bridge + Things
+    // Bridge
     public static final String BRIDGE_ID = "bridge";
-    public static final String THING_ID_ZONE = "zone";
 
     // ThingTypeUIDs
     public static final ThingTypeUID BRIDGE_TYPE_UID = new ThingTypeUID(BINDING_ID, BRIDGE_ID);
-    public static final ThingTypeUID ZONE_TYPE_UID = new ThingTypeUID(BINDING_ID, THING_ID_ZONE);
 
     // Channel IDs (müssen zu channel-types.xml passen)
     public static final String CHANNEL_NETWORK_UP = "networkUp";
@@ -42,10 +40,6 @@ public final class RainbirdBindingConstants {
     public static final String CHANNEL_ACTIVE_STATION = "activeStation";
     public static final String CHANNEL_LAST_POLL = "lastPoll";
 
-    public static final String CHANNEL_ZONE_SWITCH = "switch";
-    public static final String CHANNEL_ZONE_REMAINING_TIME = "remainingTime";
-    public static final String CHANNEL_ZONE_FLOW = "flow";
-
     // Dynamic zone channel prefixes (bridge channels)
     public static final String CHANNEL_ZONE_ACTIVE_PREFIX = "zoneActive";
     public static final String CHANNEL_ZONE_DURATION_PREFIX = "zoneDuration";
@@ -60,17 +54,24 @@ public final class RainbirdBindingConstants {
     public static final String CONFIG_PORT = "port";
     public static final String CONFIG_PASSWORD = "password";
     public static final String CONFIG_REFRESH = "refresh";
+    public static final String CONFIG_COUNTDOWN_INTERVAL = "countdownInterval";
     public static final String CONFIG_TIMEOUT = "timeout";
 
     public static final String CONFIG_DEVICE_ID = "deviceId";
-    public static final String CONFIG_ZONE_NUMBER = "zoneNumber";
-    public static final String CONFIG_DEFAULT_DURATION = "defaultDuration";
+    public static final String CONFIG_ALLOW_SELF_SIGNED = "allowSelfSignedCertificates";
+    public static final String CONFIG_SSL_FINGERPRINT = "sslCertificateFingerprint";
+
+    // Unified manual duration limits (minutes; max 99 min = 5940 s in channel-types.xml)
+    public static final int DEFAULT_MANUAL_DURATION_MINUTES = 5;
+    public static final int MIN_MANUAL_DURATION_MINUTES = 1;
+    public static final int MAX_MANUAL_DURATION_MINUTES = 99;
 
     // Thing property names
     public static final String PROPERTY_CONTROLLER_MODEL = "controller.model";
     public static final String PROPERTY_CONTROLLER_FIRMWARE = "controller.firmware";
     public static final String PROPERTY_WIFI_FIRMWARE = "wifi.firmware";
     public static final String PROPERTY_CUSTOM_STATION_NAME = "controller.customStationName";
+    public static final String PROPERTY_CITY = "controller.city";
     public static final String PROPERTY_ZIP_CODE = "controller.zipCode";
     public static final String PROPERTY_COUNTRY = "controller.country";
 }

@@ -39,6 +39,10 @@ public class RainbirdPayloadCoder {
         }
     }
 
+    public boolean isEncrypted() {
+        return sessionKey != null;
+    }
+
     public byte[] encode(Map<String, @Nullable Object> payload) throws IOException {
         String json = RainbirdJson.stringify(payload);
         byte @Nullable [] key = sessionKey;
@@ -76,17 +80,25 @@ public class RainbirdPayloadCoder {
     }
 
     private String decrypt(byte[] payload, byte[] secretKey) throws IOException {
-        if (payload.length < 48) {
-            throw new IOException("Encrypted payload too short");
+        if (payload.length < 48 || (payload.length - 48) == 0 || (payload.length - 48) % BLOCK_SIZE != 0) {
+            throw new IOException("Encrypted Rain Bird payload has invalid length: " + payload.length);
         }
+        byte[] expectedHash = Arrays.copyOfRange(payload, 0, 32);
         byte[] iv = Arrays.copyOfRange(payload, 32, 48);
         byte[] encrypted = Arrays.copyOfRange(payload, 48, payload.length);
         byte[] decrypted = aes(secretKey, iv, encrypted, Cipher.DECRYPT_MODE);
-        String text = new String(decrypted, StandardCharsets.UTF_8);
-        text = rstrip(text, '\u0010');
-        text = rstrip(text, '\n');
-        text = rstrip(text, '\u0000');
-        text = rstripWhitespace(text);
+        String rawText = new String(decrypted, StandardCharsets.UTF_8);
+        String unpadded0x10 = rstrip(rawText, '\u0010');
+        String unpaddedNull = rstrip(rstrip(unpadded0x10, '\n'), '\u0000');
+        String text = rstripWhitespace(unpaddedNull);
+
+        boolean validChecksum = MessageDigest.isEqual(expectedHash, sha256(text.getBytes(StandardCharsets.UTF_8)))
+                || MessageDigest.isEqual(expectedHash, sha256(decrypted))
+                || MessageDigest.isEqual(expectedHash, sha256(unpadded0x10.getBytes(StandardCharsets.UTF_8)))
+                || MessageDigest.isEqual(expectedHash, sha256(unpaddedNull.getBytes(StandardCharsets.UTF_8)));
+        if (!validChecksum) {
+            throw new IOException("Rain Bird payload checksum mismatch (corrupted response or wrong password)");
+        }
         return text;
     }
 

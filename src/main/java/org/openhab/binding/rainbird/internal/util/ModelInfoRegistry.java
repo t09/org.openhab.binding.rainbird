@@ -19,7 +19,7 @@ public final class ModelInfoRegistry {
             Map.entry(0x0008, new ModelInfo("ST8X_WF2", "ST8x-WiFi2")),
             Map.entry(0x0009, new ModelInfo("ESP_ME3", "ESP-ME3")),
             Map.entry(0x000A, new ModelInfo("ESP_TM2v2", "ESP-TM2")),
-            Map.entry(0x0010, new ModelInfo("MOCK_ESP_ME2", "ESP=Me2")),
+            Map.entry(0x0010, new ModelInfo("MOCK_ESP_ME2", "ESP-Me2")),
             Map.entry(0x0099, new ModelInfo("TBOS_BT", "TBOS-BT")),
             Map.entry(0x0100, new ModelInfo("TBOS_BT", "TBOS-BT")),
             Map.entry(0x0103, new ModelInfo("ESP_RZXe2", "ESP-RZXe2")),

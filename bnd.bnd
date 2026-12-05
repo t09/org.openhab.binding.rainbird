@@ -11,5 +11,8 @@ Bundle-Category: binding
 # Binding setup
 Export-Package: !*
 Private-Package: org.openhab.binding.rainbird.internal.*
-Import-Package: *
+Import-Package: \
+    org.openhab.core.*;version="[5.0,6)", \
+    javax.measure*;version="[2.2,3)", \
+    *
 -dsannotations: *

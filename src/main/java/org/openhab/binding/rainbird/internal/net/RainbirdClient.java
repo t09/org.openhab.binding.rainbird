@@ -1,19 +1,22 @@
 package org.openhab.binding.rainbird.internal.net;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
-
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
-
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
@@ -23,19 +26,34 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedTrustManager;
+import javax.net.ssl.X509TrustManager;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.binding.rainbird.internal.config.RainbirdConfiguration;
 import org.openhab.binding.rainbird.internal.util.ModelInfoRegistry;
 import org.openhab.binding.rainbird.internal.util.ModelInfoRegistry.ModelInfo;
+import org.openhab.binding.rainbird.internal.util.RainbirdFingerprintCrypto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,7 +64,15 @@ import org.slf4j.LoggerFactory;
 @NonNullByDefault
 public class RainbirdClient {
 
+    /**
+     * SHA-256 fingerprint of Rain Bird's official cloud TLS certificate ({@code rdz-rbcloud.rainbird.com}).
+     */
+    public static final String RAINBIRD_CLOUD_CERT_SHA256 = "D99D0ED76BA686740B7FBF693FF3C3B9B7E5B63C9E1FD11ED70AC50992794731";
+
     private static final Logger LOGGER = LoggerFactory.getLogger(RainbirdClient.class);
+    private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
+    private static final int MAX_STATION_PAGES = 4;
+    private static final int UINT16_UNAVAILABLE = 0xFFFF;
     private static final Map<String, String> RAINBIRD_APP_HEADERS;
 
     static {
@@ -63,59 +89,447 @@ public class RainbirdClient {
     private final RainbirdPayloadCoder coder;
     private final URI endpoint;
     private final Duration requestTimeout;
+    private final @Nullable SSLSocketFactory sslSocketFactory;
+    private final @Nullable HostnameVerifier hostnameVerifier;
+    private final AtomicBoolean loggedPeerFingerprint = new AtomicBoolean(false);
+    private final AtomicReference<@Nullable String> observedPeerFingerprint = new AtomicReference<>();
+    private final AtomicReference<byte @Nullable []> dynamicPinnedFingerprint = new AtomicReference<>();
     private final AtomicLong requestId = new AtomicLong();
+    private volatile int cachedProgramCount = -1;
+    private volatile @Nullable AvailableStationsData cachedStations;
 
     public RainbirdClient(RainbirdConfiguration configuration) {
         this.coder = new RainbirdPayloadCoder(configuration.password);
         this.requestTimeout = resolveTimeout(configuration);
-        this.endpoint = buildEndpoint(configuration);
+        this.endpoint = resolveEndpoint(configuration);
+        TlsSettings tls = createTlsSettings(configuration, this.endpoint, this.loggedPeerFingerprint,
+                this.observedPeerFingerprint, this.dynamicPinnedFingerprint);
+        this.sslSocketFactory = tls.socketFactory;
+        this.hostnameVerifier = tls.hostnameVerifier;
+    }
+
+    public URI getEndpoint() {
+        return endpoint;
+    }
+
+    public @Nullable String getObservedPeerFingerprint() {
+        return observedPeerFingerprint.get();
+    }
+
+    public boolean activateObservedPin() {
+        String fp = observedPeerFingerprint.get();
+        if (fp == null || fp.isBlank()) {
+            return false;
+        }
+        String hex = normalizeFingerprint(fp);
+        if (hex.isEmpty()) {
+            return false;
+        }
+        dynamicPinnedFingerprint.set(hexToBytes(hex));
+        return true;
     }
 
     private static Duration resolveTimeout(RainbirdConfiguration configuration) {
-        int timeout = configuration.timeoutMillis > 0 ? configuration.timeoutMillis : 5000;
+        int timeout = configuration.timeoutMillis > 0 ? configuration.timeoutMillis : 15000;
         return Duration.ofMillis(Math.max(1000, timeout));
     }
 
-    private static URI buildEndpoint(RainbirdConfiguration configuration) {
-        String host = configuration.host;
-        if (host.isBlank()) {
+    public static URI resolveEndpoint(RainbirdConfiguration configuration) {
+        String rawHost = configuration.host.trim();
+        if (rawHost.isEmpty()) {
             throw new IllegalArgumentException("Rain Bird host is not configured");
         }
 
-        String path = configuration.basePath;
-        if (path.isBlank()) {
+        boolean hasExplicitScheme = false;
+        String explicitScheme = "";
+        int schemeIdx = rawHost.indexOf("://");
+        if (schemeIdx >= 0) {
+            hasExplicitScheme = true;
+            explicitScheme = rawHost.substring(0, schemeIdx).toLowerCase(Locale.ROOT);
+            if (!"http".equals(explicitScheme) && !"https".equals(explicitScheme)) {
+                throw new IllegalArgumentException("Only HTTP and HTTPS connections are supported: " + explicitScheme);
+            }
+        }
+
+        String normalizedHost = rawHost;
+        if (!hasExplicitScheme) {
+            int slashIdx = normalizedHost.indexOf('/');
+            String authority = slashIdx >= 0 ? normalizedHost.substring(0, slashIdx) : normalizedHost;
+            String suffix = slashIdx >= 0 ? normalizedHost.substring(slashIdx) : "";
+            int firstColon = authority.indexOf(':');
+            if (firstColon >= 0 && authority.indexOf(':', firstColon + 1) >= 0 && !authority.startsWith("[")) {
+                int pct = authority.indexOf('%');
+                String cleanIpv6 = pct > 0 ? authority.substring(0, pct) : authority;
+                normalizedHost = "[" + cleanIpv6 + "]" + suffix;
+            }
+        }
+
+        String uriCandidate = hasExplicitScheme ? normalizedHost : "http://" + normalizedHost;
+        URI parsed;
+        try {
+            parsed = URI.create(uriCandidate);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid Rain Bird host: " + rawHost, e);
+        }
+
+        String host = parsed.getHost();
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("Rain Bird host is not configured");
+        }
+
+        int urlPort = parsed.getPort();
+        if (urlPort > 65535) {
+            throw new IllegalArgumentException("Invalid TCP port in Rain Bird host: " + urlPort);
+        }
+
+        String configScheme = configuration.scheme.trim().toLowerCase(Locale.ROOT);
+        if (!configScheme.isEmpty() && !"http".equals(configScheme) && !"https".equals(configScheme)) {
+            throw new IllegalArgumentException("Only HTTP and HTTPS schemes are supported: " + configScheme);
+        }
+
+        int configuredPort = configuration.port;
+        int effectivePort;
+        if (urlPort > 0) {
+            effectivePort = urlPort;
+        } else if (hasExplicitScheme) {
+            if ("https".equals(explicitScheme)) {
+                effectivePort = (configuredPort <= 0 || configuredPort == 80) ? 443 : configuredPort;
+            } else {
+                effectivePort = (configuredPort <= 0 || configuredPort == 443) ? 80 : configuredPort;
+            }
+        } else if (configuredPort > 0) {
+            effectivePort = configuredPort;
+        } else if ("http".equals(configScheme)) {
+            effectivePort = 80;
+        } else {
+            effectivePort = 443;
+        }
+
+        String effectiveScheme;
+        if (hasExplicitScheme) {
+            effectiveScheme = explicitScheme;
+        } else if (!configScheme.isEmpty()) {
+            effectiveScheme = configScheme;
+        } else {
+            effectiveScheme = (effectivePort == 443 || effectivePort == 8443) ? "https" : "http";
+        }
+
+        String rawPath = parsed.getPath();
+        String path = (rawPath != null && !rawPath.isBlank() && !"/".equals(rawPath.trim())) ? rawPath.trim()
+                : configuration.basePath.trim();
+        if (path.isEmpty() || "/".equals(path)) {
             path = "/stick";
         }
-        path = path.trim();
         if (!path.startsWith("/")) {
             path = "/" + path;
         }
 
         try {
-            int port = configuration.port;
-            if (port <= 0) {
-                port = -1;
-            }
-            String scheme = "http";
-            String hostStr = host.trim();
-            if (hostStr.startsWith("https://")) {
-                scheme = "https";
-                hostStr = hostStr.substring(8);
-            } else if (hostStr.startsWith("http://")) {
-                hostStr = hostStr.substring(7);
-            } else if (port == 443) {
-                scheme = "https";
-            }
-            return new URI(scheme, null, hostStr, port, path, null, null);
+            return new URI(effectiveScheme, null, host, effectivePort, path, null, null);
         } catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid Rain Bird endpoint", e);
         }
+    }
+
+    public static String normalizeFingerprint(@Nullable String fingerprint) {
+        if (fingerprint == null || fingerprint.isBlank()) {
+            return "";
+        }
+        String cleaned = fingerprint.replaceAll("[:\\-\\s]", "").toUpperCase(Locale.ROOT);
+        if (!cleaned.matches("[0-9A-F]{64}")) {
+            throw new IllegalArgumentException(
+                    "Invalid SHA-256 certificate fingerprint (expected 64 hex characters)");
+        }
+        return cleaned;
+    }
+
+    private static TlsSettings createTlsSettings(RainbirdConfiguration configuration, URI endpoint,
+            AtomicBoolean loggedPeerFingerprint, AtomicReference<@Nullable String> observedPeerFingerprint,
+            AtomicReference<byte @Nullable []> dynamicPinnedFingerprint) {
+        String normalizedPin = RainbirdFingerprintCrypto.decryptIfEncrypted(configuration.sslCertificateFingerprint,
+                configuration.password);
+        if (!"https".equalsIgnoreCase(endpoint.getScheme())) {
+            return new TlsSettings(null, null);
+        }
+        if (normalizedPin.isEmpty() && !configuration.allowSelfSignedCertificates) {
+            // Standard JVM certificate and hostname verification
+            return new TlsSettings(null, null);
+        }
+        try {
+            if (!normalizedPin.isEmpty()) {
+                byte[] expectedBytes = hexToBytes(normalizedPin);
+                TrustManager[] pinManagers;
+                if (configuration.cloudMode) {
+                    @Nullable
+                    X509TrustManager defaultTrustManager = createDefaultX509TrustManager();
+                    pinManagers = new TrustManager[] { new X509TrustManager() {
+                        @Override
+                        public X509Certificate[] getAcceptedIssuers() {
+                            return defaultTrustManager != null ? defaultTrustManager.getAcceptedIssuers()
+                                    : new X509Certificate[0];
+                        }
+
+                        @Override
+                        public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType) {
+                        }
+
+                        @Override
+                        public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType)
+                                throws CertificateException {
+                            try {
+                                verifyPinnedCertificate(certs, expectedBytes);
+                            } catch (CertificateException pinFailure) {
+                                if (defaultTrustManager != null && certs != null) {
+                                    try {
+                                        defaultTrustManager.checkServerTrusted(certs, authType);
+                                        return;
+                                    } catch (CertificateException ignored) {
+                                        // Preserve specific SHA-256 mismatch error below
+                                    }
+                                }
+                                throw pinFailure;
+                            }
+                        }
+                    } };
+                } else {
+                    // Use X509ExtendedTrustManager for local LAN sticks so Java does not wrap it in
+                    // AbstractTrustManagerWrapper and reject certificates lacking SAN extensions.
+                    pinManagers = new TrustManager[] { new X509ExtendedTrustManager() {
+                        @Override
+                        public X509Certificate[] getAcceptedIssuers() {
+                            return new X509Certificate[0];
+                        }
+
+                        @Override
+                        public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType) {
+                        }
+
+                        @Override
+                        public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                                @Nullable Socket socket) {
+                        }
+
+                        @Override
+                        public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                                @Nullable SSLEngine engine) {
+                        }
+
+                        @Override
+                        public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType)
+                                throws CertificateException {
+                            verifyPinnedCertificate(certs, expectedBytes);
+                        }
+
+                        @Override
+                        public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                                @Nullable Socket socket) throws CertificateException {
+                            verifyPinnedCertificate(certs, expectedBytes);
+                        }
+
+                        @Override
+                        public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                                @Nullable SSLEngine engine) throws CertificateException {
+                            verifyPinnedCertificate(certs, expectedBytes);
+                        }
+                    } };
+                }
+                SSLContext sc = SSLContext.getInstance("TLS");
+                sc.init(null, pinManagers, new SecureRandom());
+                HostnameVerifier pinVerifier = configuration.cloudMode
+                        ? HttpsURLConnection.getDefaultHostnameVerifier()
+                        : (hostname, session) -> verifySessionCertificate(session, expectedBytes);
+                return new TlsSettings(sc.getSocketFactory(), pinVerifier);
+            }
+
+            // Explicit opt-in for self-signed LAN certificates (with TOFU pinning support; X509ExtendedTrustManager
+            // avoids implicit SAN/IP hostname checks on local LNK sticks without SAN extensions).
+            TrustManager[] optInManagers = new TrustManager[] { new X509ExtendedTrustManager() {
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType) {
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                        @Nullable Socket socket) {
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                        @Nullable SSLEngine engine) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType)
+                        throws CertificateException {
+                    handleTofuServerCerts(certs, dynamicPinnedFingerprint, observedPeerFingerprint,
+                            loggedPeerFingerprint);
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                        @Nullable Socket socket) throws CertificateException {
+                    handleTofuServerCerts(certs, dynamicPinnedFingerprint, observedPeerFingerprint,
+                            loggedPeerFingerprint);
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate @Nullable [] certs, @Nullable String authType,
+                        @Nullable SSLEngine engine) throws CertificateException {
+                    handleTofuServerCerts(certs, dynamicPinnedFingerprint, observedPeerFingerprint,
+                            loggedPeerFingerprint);
+                }
+            } };
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, optInManagers, new SecureRandom());
+            HostnameVerifier optInVerifier = (hostname, session) -> {
+                byte[] activeDynamicPin = dynamicPinnedFingerprint.get();
+                if (activeDynamicPin != null) {
+                    return verifySessionCertificate(session, activeDynamicPin);
+                }
+                return true;
+            };
+            return new TlsSettings(sc.getSocketFactory(), optInVerifier);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to initialize TLS configuration for Rain Bird client", e);
+        }
+    }
+
+    private static void handleTofuServerCerts(X509Certificate @Nullable [] certs,
+            AtomicReference<byte @Nullable []> dynamicPinnedFingerprint,
+            AtomicReference<@Nullable String> observedPeerFingerprint,
+            AtomicBoolean loggedPeerFingerprint) throws CertificateException {
+        byte[] activeDynamicPin = dynamicPinnedFingerprint.get();
+        if (activeDynamicPin != null) {
+            verifyPinnedCertificate(certs, activeDynamicPin);
+            return;
+        }
+        if (certs != null && certs.length > 0) {
+            try {
+                String fp = formatFingerprint(sha256(certs[0].getEncoded()));
+                observedPeerFingerprint.set(fp);
+                if (loggedPeerFingerprint.compareAndSet(false, true)) {
+                    LOGGER.info("Rain Bird stick TLS certificate SHA-256 fingerprint: {}", fp);
+                }
+            } catch (CertificateEncodingException | IOException e) {
+                LOGGER.debug("Could not compute peer certificate fingerprint", e);
+            }
+        }
+    }
+
+    private static boolean verifySessionCertificate(javax.net.ssl.SSLSession session, byte[] expectedBytes) {
+        try {
+            Certificate[] peerCerts = session.getPeerCertificates();
+            if (peerCerts.length == 0) {
+                return false;
+            }
+            byte[] actual = sha256(peerCerts[0].getEncoded());
+            return MessageDigest.isEqual(expectedBytes, actual);
+        } catch (CertificateEncodingException | IOException e) {
+            LOGGER.debug("Pinned TLS hostname verification failed", e);
+            return false;
+        }
+    }
+
+    private static void verifyPinnedCertificate(X509Certificate @Nullable [] certs, byte[] expectedBytes)
+            throws CertificateException {
+        if (certs == null || certs.length == 0) {
+            throw new CertificateException("Server presented no X.509 certificate");
+        }
+        try {
+            byte[] actual = sha256(certs[0].getEncoded());
+            if (!MessageDigest.isEqual(expectedBytes, actual)) {
+                throw new CertificateException("Server certificate SHA-256 fingerprint mismatch: got "
+                        + formatFingerprint(actual) + ", expected " + formatFingerprint(expectedBytes));
+            }
+        } catch (IOException e) {
+            throw new CertificateException("Unable to compute certificate fingerprint", e);
+        }
+    }
+
+    private static @Nullable X509TrustManager createDefaultX509TrustManager() {
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init((KeyStore) null);
+            for (TrustManager tm : tmf.getTrustManagers()) {
+                if (tm instanceof X509TrustManager x509) {
+                    return x509;
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.debug("Could not initialize JVM default X509TrustManager", e);
+        }
+        return null;
+    }
+
+    private static byte[] sha256(byte[] input) throws IOException {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(input);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 algorithm not available", e);
+        }
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    public static String formatFingerprint(byte[] digest) {
+        StringBuilder sb = new StringBuilder(digest.length * 3);
+        for (int i = 0; i < digest.length; i++) {
+            if (i > 0) {
+                sb.append(':');
+            }
+            sb.append(String.format(Locale.ROOT, "%02X", digest[i] & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Lightweight reachability check (e.g. for verifying a fallback transport).
+     */
+    public boolean checkReachable() throws IOException, InterruptedException {
+        invoke("getNetworkStatus", new LinkedHashMap<String, @Nullable Object>(), false);
+        return true;
+    }
+
+    /**
+     * Verifies both TLS certificate identity (when pinned) and controller password
+     * using a lightweight {@code getWifiParams} request.
+     */
+    public boolean verifyIdentity() throws IOException, InterruptedException {
+        invoke("getWifiParams", new LinkedHashMap<String, @Nullable Object>(), true);
+        return true;
     }
 
     /**
      * Poll the controller for its current status, programs and zone state.
      */
     public PollingResult poll() throws IOException, InterruptedException {
+        PollingResult status = pollStatus(true);
+        List<String> scheduleSummaries = List.of();
+        try {
+            scheduleSummaries = fetchScheduleSummaries(status.getProgramStatus().getProgramCount(),
+                    status.getZoneStatus().getAvailableZones(), status.getZoneStatus().getSlotCount());
+        } catch (IOException e) {
+            LOGGER.debug("Schedule retrieval failed during poll, preserving status values: {}", e.getMessage());
+        }
+        ProgramStatus programStatus = new ProgramStatus(status.getProgramStatus().getProgramCount(), scheduleSummaries);
+        return new PollingResult(status.getControllerStatus(), programStatus, status.getZoneStatus());
+    }
+
+    /**
+     * Poll time-critical controller status without reading schedule segments.
+     */
+    public PollingResult pollStatus(boolean refreshStationsAndSettings) throws IOException, InterruptedException {
         Map<String, @Nullable Object> networkPayload = invoke("getNetworkStatus",
                 new LinkedHashMap<String, @Nullable Object>());
         NetworkStatus networkStatus = new NetworkStatus(asBoolean(networkPayload.get("networkUp")),
@@ -125,25 +539,64 @@ public class RainbirdClient {
                 new LinkedHashMap<String, @Nullable Object>());
         WifiStatus wifiStatus = decodeWifiStatus(wifiPayload);
 
-        Map<String, @Nullable Object> settingsPayload = invoke("getSettings",
-                new LinkedHashMap<String, @Nullable Object>());
-        int programCount = asInt(settingsPayload.get("numPrograms"), 0);
+        int programCount = cachedProgramCount;
+        AvailableStationsData stations = cachedStations;
+        if (refreshStationsAndSettings || programCount < 0 || stations == null) {
+            Map<String, @Nullable Object> settingsPayload = invoke("getSettings",
+                    new LinkedHashMap<String, @Nullable Object>());
+            programCount = asInt(settingsPayload.get("numPrograms"), 0);
+            stations = fetchAvailableStations();
+            cachedProgramCount = programCount;
+            cachedStations = stations;
+        }
 
-        AvailableStationsData stations = sendCommand(StickCommand.AVAILABLE_STATIONS,
-                RainbirdClient::decodeAvailableStations, 0);
         CombinedState combinedState = sendCommand(StickCommand.COMBINED_CONTROLLER_STATE,
                 RainbirdClient::decodeCombinedControllerState);
 
-        List<String> scheduleSummaries = fetchScheduleSummaries(programCount, stations);
-
         ControllerStatus controllerStatus = new ControllerStatus(networkStatus, wifiStatus, combinedState,
                 Instant.now());
-        ProgramStatus programStatus = new ProgramStatus(programCount, scheduleSummaries);
+        ProgramStatus programStatus = new ProgramStatus(programCount, List.of());
         ZoneStatus zoneStatus = new ZoneStatus(stations.activeZones(), stations.slotCount(),
-                combinedState.getActiveStation(),
-                combinedState.getRemainingRuntime());
+                combinedState.getActiveStation(), combinedState.getRemainingRuntime());
 
         return new PollingResult(controllerStatus, programStatus, zoneStatus);
+    }
+
+    /**
+     * Fetch and parse irrigation schedule summaries independently of status polling.
+     */
+    public List<String> fetchScheduleSummaries(int programCount, Set<Integer> activeZones, int slotCount)
+            throws IOException, InterruptedException {
+        return fetchScheduleSummaries(programCount, new AvailableStationsData(activeZones, slotCount));
+    }
+
+    private AvailableStationsData fetchAvailableStations() throws IOException, InterruptedException {
+        AvailableStationsData page0 = sendCommandWithRetry(StickCommand.AVAILABLE_STATIONS,
+                RainbirdClient::decodeAvailableStations, true, 0);
+        if (page0.slotCount() < 32 || !page0.activeZones().contains(32)) {
+            return page0;
+        }
+        Set<Integer> mergedZones = new HashSet<>(page0.activeZones());
+        int totalSlots = page0.slotCount();
+        for (int page = 1; page < MAX_STATION_PAGES; page++) {
+            try {
+                AvailableStationsData nextPage = sendCommandWithRetry(StickCommand.AVAILABLE_STATIONS,
+                        RainbirdClient::decodeAvailableStations, true, page);
+                if (nextPage.activeZones().isEmpty()) {
+                    break;
+                }
+                mergedZones.addAll(nextPage.activeZones());
+                totalSlots += nextPage.slotCount();
+                if (!nextPage.activeZones().contains((page + 1) * 32)) {
+                    break;
+                }
+            } catch (IOException e) {
+                LOGGER.debug("Optional station page {} not supported or failed: {}", Integer.valueOf(page),
+                        e.getMessage());
+                break;
+            }
+        }
+        return new AvailableStationsData(mergedZones, totalSlots);
     }
 
     /**
@@ -174,8 +627,9 @@ public class RainbirdClient {
      */
     public WeatherStatus getWeatherAndStatus(String stickId, String country, String zipCode)
             throws IOException, InterruptedException {
+        String normalizedStickId = stickId.replaceAll("[:\\-\\s]", "").toUpperCase(Locale.ROOT);
         Map<String, @Nullable Object> params = new LinkedHashMap<>();
-        params.put("StickId", stickId);
+        params.put("StickId", normalizedStickId);
         params.put("Country", country);
         params.put("ZipCode", zipCode);
         Map<String, @Nullable Object> response = invoke("requestWeatherAndStatus", params);
@@ -187,17 +641,21 @@ public class RainbirdClient {
      */
     public RainbirdCommandResult runProgram(int programIndex) {
         if (programIndex < 0 || programIndex > 255) {
-            return failureResult(StickCommand.MANUALLY_RUN_PROGRAM);
+            return new RainbirdCommandResult(false, StickCommand.MANUALLY_RUN_PROGRAM.commandEcho(), null,
+                    "Ungültiger Programmindex: " + programIndex, false);
         }
         try {
-            return sendCommand(StickCommand.MANUALLY_RUN_PROGRAM, RainbirdClient::decodeCommandResult,
+            return sendCommandWithRetry(StickCommand.MANUALLY_RUN_PROGRAM, RainbirdClient::decodeCommandResult, false,
                     Integer.valueOf(programIndex));
         } catch (IOException e) {
             LOGGER.warn("Error starting program {}", Integer.valueOf(programIndex), e);
+            return new RainbirdCommandResult(false, StickCommand.MANUALLY_RUN_PROGRAM.commandEcho(), null,
+                    e.getMessage(), true);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return new RainbirdCommandResult(false, StickCommand.MANUALLY_RUN_PROGRAM.commandEcho(), null,
+                    "Programmbefehl unterbrochen", true);
         }
-        return failureResult(StickCommand.MANUALLY_RUN_PROGRAM);
     }
 
     /**
@@ -205,19 +663,23 @@ public class RainbirdClient {
      */
     public RainbirdCommandResult runStation(int zone, int durationMinutes) {
         if (zone <= 0) {
-            return failureResult(StickCommand.MANUALLY_RUN_STATION);
+            return new RainbirdCommandResult(false, StickCommand.MANUALLY_RUN_STATION.commandEcho(), null,
+                    "Ungültige Zonennummer: " + zone, false);
         }
-        int safeZone = Math.max(0, Math.min(65535, zone));
+        int safeZone = Math.max(1, Math.min(65535, zone));
         int safeDuration = Math.max(1, Math.min(255, durationMinutes));
         try {
-            return sendCommand(StickCommand.MANUALLY_RUN_STATION, RainbirdClient::decodeCommandResult,
+            return sendCommandWithRetry(StickCommand.MANUALLY_RUN_STATION, RainbirdClient::decodeCommandResult, false,
                     Integer.valueOf(safeZone), Integer.valueOf(safeDuration));
         } catch (IOException e) {
             LOGGER.warn("Error starting zone {}", Integer.valueOf(zone), e);
+            return new RainbirdCommandResult(false, StickCommand.MANUALLY_RUN_STATION.commandEcho(), null,
+                    e.getMessage(), true);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return new RainbirdCommandResult(false, StickCommand.MANUALLY_RUN_STATION.commandEcho(), null,
+                    "Zonenbefehl unterbrochen", true);
         }
-        return failureResult(StickCommand.MANUALLY_RUN_STATION);
     }
 
     /**
@@ -242,27 +704,45 @@ public class RainbirdClient {
      */
     public RainbirdCommandResult stopAllZones() {
         try {
-            return sendCommand(StickCommand.STOP_IRRIGATION, RainbirdClient::decodeCommandResult);
+            return sendCommandWithRetry(StickCommand.STOP_IRRIGATION, RainbirdClient::decodeCommandResult, true);
         } catch (IOException e) {
             LOGGER.warn("Error stopping irrigation", e);
+            return new RainbirdCommandResult(false, StickCommand.STOP_IRRIGATION.commandEcho(), null,
+                    e.getMessage(), true);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return new RainbirdCommandResult(false, StickCommand.STOP_IRRIGATION.commandEcho(), null,
+                    "Stoppbefehl unterbrochen", true);
         }
-        return failureResult(StickCommand.STOP_IRRIGATION);
     }
 
     protected synchronized Map<String, @Nullable Object> invoke(String method, Map<String, @Nullable Object> params)
             throws IOException, InterruptedException {
-        Map<String, @Nullable Object> payload = RainbirdPayloadCoder.requestPayload(nextRequestId(), method,
+        return invoke(method, params, true);
+    }
+
+    protected synchronized Map<String, @Nullable Object> invoke(String method, Map<String, @Nullable Object> params,
+            boolean retryOnTransportError) throws IOException, InterruptedException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Rain Bird request interrupted");
+        }
+        long expectedId = nextRequestId();
+        Map<String, @Nullable Object> payload = RainbirdPayloadCoder.requestPayload(expectedId, method,
                 new LinkedHashMap<>(params));
         byte[] body = coder.encode(payload);
         if (LOGGER.isDebugEnabled()) {
-            LOGGER.debug("Sending Rain Bird request '{}' to {} with payload {}", method, endpoint, payload);
+            LOGGER.debug("Sending Rain Bird request '{}' (id={}) to {} with payload {}", method,
+                    Long.valueOf(expectedId), endpoint, payload);
         }
-        byte[] responseBody = sendRequest(body);
+        byte[] responseBody = sendRequest(body, retryOnTransportError);
         Map<String, @Nullable Object> envelope = coder.decode(responseBody);
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug("Rain Bird response for '{}' from {}: {}", method, endpoint, envelope);
+        }
+        Object responseIdObj = envelope.get("id");
+        if (!(responseIdObj instanceof Number) || ((Number) responseIdObj).longValue() != expectedId) {
+            throw new IOException(
+                    "Rain Bird JSON-RPC id mismatch: expected " + expectedId + ", got " + responseIdObj);
         }
         Map<String, @Nullable Object> error = asMap(envelope.get("error"));
         if (error != null) {
@@ -275,17 +755,17 @@ public class RainbirdClient {
         return result;
     }
 
-    private byte[] sendRequest(byte[] body) throws IOException {
-        return sendRequestInternal(body, false);
+    private byte[] sendRequest(byte[] body, boolean retryOnTransportError) throws IOException, InterruptedException {
+        return sendRequestInternal(body, false, retryOnTransportError);
     }
 
-    private byte[] sendRequestInternal(byte[] body, boolean isRetry) throws IOException {
-        try {
-            // Add a small delay between requests to avoid overwhelming the slow ESP-TM2 web server
-            Thread.sleep(100);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    private byte[] sendRequestInternal(byte[] body, boolean isRetry, boolean retryOnTransportError)
+            throws IOException, InterruptedException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Rain Bird request interrupted");
         }
+        // Add a small delay between requests to avoid overwhelming the slow ESP-TM2 web server
+        Thread.sleep(100);
         HttpURLConnection connection = openConnection();
         try {
             if (LOGGER.isDebugEnabled()) {
@@ -303,19 +783,23 @@ public class RainbirdClient {
                         toHexDump(response));
             }
             if (status >= 400) {
-                throw new IOException("Unexpected HTTP status " + status + " from Rain Bird controller");
+                throw new HttpStatusException(status,
+                        "Unexpected HTTP status " + status + " from Rain Bird controller");
             }
             return response;
-        } catch (Exception e) {
+        } catch (IOException e) {
             // Disconnect to drop the broken or stale connection from the pool
             connection.disconnect();
-            
-            // Retry exactly once to recover from stale keep-alive connections
-            if (!isRetry) {
+
+            if (e instanceof HttpStatusException || e instanceof SSLException) {
+                throw e;
+            }
+            // Retry at most once for idempotent / safe requests on stale keep-alive transport errors
+            if (!isRetry && retryOnTransportError && !Thread.currentThread().isInterrupted()) {
                 if (LOGGER.isDebugEnabled()) {
                     LOGGER.debug("Request failed (stale connection?), retrying once: {}", e.getMessage());
                 }
-                return sendRequestInternal(body, true);
+                return sendRequestInternal(body, true, retryOnTransportError);
             }
             throw e;
         }
@@ -324,26 +808,18 @@ public class RainbirdClient {
     private HttpURLConnection openConnection() throws IOException {
         URL url = endpoint.toURL();
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        
-        if (connection instanceof HttpsURLConnection) {
-            try {
-                TrustManager[] trustAllCerts = new TrustManager[] {
-                    new X509TrustManager() {
-                        public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
-                        public void checkClientTrusted(X509Certificate[] certs, String authType) { }
-                        public void checkServerTrusted(X509Certificate[] certs, String authType) { }
-                    }
-                };
-                SSLContext sc = SSLContext.getInstance("TLSv1.2");
-                sc.init(null, trustAllCerts, new java.security.SecureRandom());
-                HttpsURLConnection httpsConnection = (HttpsURLConnection) connection;
-                httpsConnection.setSSLSocketFactory(sc.getSocketFactory());
-                httpsConnection.setHostnameVerifier((hostname, session) -> true);
-            } catch (Exception e) {
-                LOGGER.warn("Failed to configure SSL for Rainbird stick", e);
+
+        if (connection instanceof HttpsURLConnection httpsConnection) {
+            SSLSocketFactory sf = this.sslSocketFactory;
+            if (sf != null) {
+                httpsConnection.setSSLSocketFactory(sf);
+            }
+            HostnameVerifier hv = this.hostnameVerifier;
+            if (hv != null) {
+                httpsConnection.setHostnameVerifier(hv);
             }
         }
-        
+
         int timeout = toTimeoutMillis(requestTimeout);
         connection.setConnectTimeout(timeout);
         connection.setReadTimeout(timeout);
@@ -353,6 +829,9 @@ public class RainbirdClient {
         connection.setRequestMethod("POST");
         connection.setUseCaches(false);
         RAINBIRD_APP_HEADERS.forEach(connection::setRequestProperty);
+        if (!coder.isEncrypted()) {
+            connection.setRequestProperty("Content-Type", "application/json");
+        }
         return connection;
     }
 
@@ -372,9 +851,25 @@ public class RainbirdClient {
         if (responseStream == null) {
             return new byte[0];
         }
-        try (InputStream stream = wrapContentStream(responseStream, connection.getContentEncoding())) {
-            return stream.readAllBytes();
+        try (InputStream rawStream = responseStream;
+                InputStream stream = wrapContentStream(rawStream, connection.getContentEncoding())) {
+            return readBounded(stream, MAX_RESPONSE_BYTES);
         }
+    }
+
+    private static byte[] readBounded(InputStream stream, int maxBytes) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = stream.read(chunk)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new IOException("Rain Bird response exceeded maximum allowed size of " + maxBytes + " bytes");
+            }
+            buffer.write(chunk, 0, read);
+        }
+        return buffer.toByteArray();
     }
 
     private InputStream wrapContentStream(InputStream stream, @Nullable String encoding) throws IOException {
@@ -393,6 +888,11 @@ public class RainbirdClient {
 
     private <T> T sendCommand(StickCommand command, SipDecoder<T> decoder, Object... args)
             throws IOException, InterruptedException {
+        return sendCommandWithRetry(command, decoder, true, args);
+    }
+
+    private <T> T sendCommandWithRetry(StickCommand command, SipDecoder<T> decoder, boolean retryOnTransportError,
+            Object... args) throws IOException, InterruptedException {
         String payload = command.encode(args);
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug("Tunneling StickCommand {} with payload '{}'", command.name(), payload);
@@ -400,7 +900,7 @@ public class RainbirdClient {
         Map<String, @Nullable Object> params = new LinkedHashMap<>();
         params.put("data", payload);
         params.put("length", command.length);
-        Map<String, @Nullable Object> response = invoke("tunnelSip", params);
+        Map<String, @Nullable Object> response = invoke("tunnelSip", params, retryOnTransportError);
         String data = asString(response.get("data"));
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug("Received StickCommand response for {}: '{}'", command.name(), data);
@@ -416,26 +916,30 @@ public class RainbirdClient {
 
     private static WifiStatus decodeWifiStatus(@Nullable Map<String, @Nullable Object> wifiParams) {
         if (wifiParams == null) {
-            return new WifiStatus(0, null, null, null);
+            return new WifiStatus((Integer) null, null, null, null, null);
         }
-        int rssi = asInt(wifiParams.get("rssi"), 0);
+        Integer rssi = asIntegerNullable(wifiParams.get("rssi"));
         String ssid = asString(wifiParams.get("wifiSsid"));
         String mac = asString(wifiParams.get("macAddress"));
         String firmware = asString(wifiParams.get("stickVersion"));
-        return new WifiStatus(rssi, ssid, mac, firmware);
+        String stickId = asString(wifiParams.get("stickId"));
+        return new WifiStatus(rssi, ssid, mac, firmware, stickId);
     }
 
     private static AvailableStationsData decodeAvailableStations(StickCommand command, String data) throws IOException {
         expectPrefix(command, data, "83");
-        if (data.length() < 12) {
-            return new AvailableStationsData(Set.of(), 0);
+        if (data.length() < 6) {
+            throw new IOException("Available stations response too short");
         }
-        int page = safeParseHex(data, 2, 2);
+        int page = parseHex(data, 2, 2);
         String mask = data.substring(4);
+        if (mask.length() % 2 != 0) {
+            throw new IOException("Available stations bitmask has odd hex length");
+        }
         Set<Integer> active = new HashSet<>();
-        int position = page * 8;
+        int position = page * 32;
         for (int i = 0; i + 2 <= mask.length(); i += 2) {
-            int current = safeParseHex(mask, i, 2);
+            int current = parseHex(mask, i, 2);
             for (int bit = 0; bit < 8; bit++) {
                 if ((current & (1 << bit)) != 0) {
                     active.add(position + bit + 1);
@@ -469,16 +973,21 @@ public class RainbirdClient {
         int day = parseHex(data, 8, 2);
         int month = parseHex(data, 10, 1);
         int year = parseHex(data, 11, 3);
-        int delaySetting = parseHex(data, 14, 4);
+        int rawDelay = parseHex(data, 14, 4);
         int sensorState = parseHex(data, 18, 2);
         int irrigationState = parseHex(data, 20, 2);
-        int seasonalAdjust = parseHex(data, 22, 4);
-        int remainingRuntime = parseHex(data, 26, 4);
+        int rawSeasonalAdjust = parseHex(data, 22, 4);
+        int rawRemainingRuntime = parseHex(data, 26, 4);
         int activeStation = parseHex(data, 30, 2);
-        LocalDateTime controllerTime = safeControllerTime(year, month, day, hour, minute, second);
+        @Nullable
+        Integer delaySetting = rawDelay == UINT16_UNAVAILABLE ? null : Integer.valueOf(rawDelay);
+        @Nullable
+        Integer seasonalAdjust = rawSeasonalAdjust == UINT16_UNAVAILABLE ? null : Integer.valueOf(rawSeasonalAdjust);
+        int remainingRuntime = rawRemainingRuntime == UINT16_UNAVAILABLE ? 0 : rawRemainingRuntime;
+        @Nullable
+        LocalDateTime controllerTime = parseControllerTime(year, month, day, hour, minute, second);
         return new CombinedState(delaySetting, sensorState, irrigationState, seasonalAdjust, remainingRuntime,
-                activeStation,
-                controllerTime);
+                activeStation, controllerTime);
     }
 
     private static ControllerFirmwareVersion decodeControllerFirmwareVersion(StickCommand command, String data)
@@ -495,21 +1004,30 @@ public class RainbirdClient {
 
     private static RainbirdCommandResult decodeCommandResult(StickCommand command, String data) throws IOException {
         if (data.length() < 4) {
-            LOGGER.debug("Truncated acknowledgement {} for {}", data, command);
-            return failureResult(command);
+            throw new IOException("Truncated acknowledgement '" + data + "' for command " + command.name());
         }
         String prefix = data.substring(0, 2);
         if ("00".equals(prefix)) {
             int echo = parseHex(data, 2, 2);
-            int nak = parseHex(data, 4, 2);
-            return new RainbirdCommandResult(false, echo, Integer.valueOf(nak));
+            if (echo != command.commandEcho()) {
+                throw new IOException("Unexpected NAK command echo 0x" + String.format("%02X", echo)
+                        + " for command " + command.name());
+            }
+            @Nullable
+            Integer nak = data.length() >= 6 ? Integer.valueOf(parseHex(data, 4, 2)) : null;
+            String msg = "Controller rejected command " + command.name()
+                    + (nak != null ? String.format(" (NAK 0x%02X)", nak) : "");
+            return new RainbirdCommandResult(false, echo, nak, msg, false);
         }
         if ("01".equals(prefix)) {
             int echo = parseHex(data, 2, 2);
-            return new RainbirdCommandResult(true, echo, null);
+            if (echo != command.commandEcho()) {
+                throw new IOException("Unexpected ACK command echo 0x" + String.format("%02X", echo)
+                        + " for command " + command.name());
+            }
+            return new RainbirdCommandResult(true, echo, null, null, false);
         }
-        LOGGER.debug("Unexpected acknowledgement {} for {}", data, command);
-        return failureResult(command);
+        throw new IOException("Unexpected acknowledgement '" + data + "' for command " + command.name());
     }
 
     private static String decodeScheduleSegment(StickCommand command, String data) throws IOException {
@@ -555,12 +1073,21 @@ public class RainbirdClient {
         String stickId = asString(response.get("StickId"));
         @Nullable
         String controllerName = null;
+        @Nullable
+        String city = null;
+        Map<String, @Nullable Object> weather = asMap(response.get("Weather"));
+        if (weather != null) {
+            city = asString(weather.get("city"));
+        }
         Map<Integer, String> stationNames = new LinkedHashMap<>();
         Map<String, @Nullable Object> controller = asMap(response.get("Controller"));
         if (controller != null) {
             controllerName = asString(controller.get("custom_name"));
             if (controllerName == null) {
                 controllerName = asString(controller.get("customName"));
+            }
+            if (controllerName == null) {
+                controllerName = asString(controller.get("name"));
             }
             Map<@Nullable Object, @Nullable Object> names = asMapGeneric(controller.get("customStationNames"));
             if (names != null) {
@@ -580,9 +1107,11 @@ public class RainbirdClient {
             }
         }
         if (LOGGER.isDebugEnabled()) {
-            LOGGER.debug("Rain Bird getWeatherAndStatus response payload: {}. Extracted stickId: '{}', controllerName: '{}', stations: {}", response, stickId, controllerName, stationNames);
+            LOGGER.debug(
+                    "Rain Bird getWeatherAndStatus response payload: {}. Extracted stickId: '{}', city: '{}', controllerName: '{}', stations: {}",
+                    response, stickId, city, controllerName, stationNames);
         }
-        return new WeatherStatus(stickId, controllerName, stationNames);
+        return new WeatherStatus(stickId, controllerName, city, stationNames);
     }
 
     private List<String> fetchScheduleSummaries(int programCount, AvailableStationsData stations)
@@ -615,6 +1144,23 @@ public class RainbirdClient {
 
     private long nextRequestId() {
         return requestId.incrementAndGet();
+    }
+
+    private static @Nullable Integer asIntegerNullable(@Nullable Object value) {
+        if (value instanceof Number) {
+            return Integer.valueOf(((Number) value).intValue());
+        }
+        if (value instanceof String) {
+            String trimmed = ((String) value).trim();
+            if (!trimmed.isEmpty()) {
+                try {
+                    return Integer.valueOf(Integer.parseInt(trimmed));
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
+        }
+        return null;
     }
 
     private static int asInt(@Nullable Object value, int defaultValue) {
@@ -671,28 +1217,24 @@ public class RainbirdClient {
         if (position < 0 || end > data.length()) {
             throw new IOException("Rain Bird tunnel response truncated");
         }
-        return Integer.parseInt(data.substring(position, end), 16);
-    }
-
-    private static int safeParseHex(String data, int position, int length) {
+        String segment = data.substring(position, end);
         try {
-            return parseHex(data, position, length);
-        } catch (IOException | NumberFormatException e) {
-            LOGGER.debug("Unable to parse field at {} with length {} from {}", Integer.valueOf(position),
-                    Integer.valueOf(length), data, e);
-            return 0;
+            return Integer.parseInt(segment, 16);
+        } catch (NumberFormatException e) {
+            throw new IOException(
+                    "Invalid hex field '" + segment + "' at position " + position + " in Rain Bird response", e);
         }
     }
 
-    private static LocalDateTime safeControllerTime(int year, int month, int day, int hour, int minute, int second) {
+    private static @Nullable LocalDateTime parseControllerTime(int year, int month, int day, int hour, int minute,
+            int second) {
         try {
-            int safeMonth = Math.max(1, Math.min(month, 12));
-            int safeDay = Math.max(1, Math.min(day, 28));
-            return LocalDateTime.of(year, safeMonth, safeDay, hour, minute, second);
+            return LocalDateTime.of(year, month, day, hour, minute, second);
         } catch (DateTimeException e) {
-            LOGGER.debug("Invalid controller time: {}-{}-{} {}:{}:{}", Integer.valueOf(year), Integer.valueOf(month),
-                    Integer.valueOf(day), Integer.valueOf(hour), Integer.valueOf(minute), Integer.valueOf(second));
-            return LocalDateTime.now();
+            LOGGER.debug("Invalid controller time reported: {}-{}-{} {}:{}:{}", Integer.valueOf(year),
+                    Integer.valueOf(month), Integer.valueOf(day), Integer.valueOf(hour), Integer.valueOf(minute),
+                    Integer.valueOf(second));
+            return null;
         }
     }
 
@@ -906,12 +1448,19 @@ public class RainbirdClient {
 
         private final @Nullable String stickId;
         private final @Nullable String controllerName;
+        private final @Nullable String city;
         private final Map<Integer, String> customStationNames;
 
         public WeatherStatus(@Nullable String stickId, @Nullable String controllerName,
                 Map<Integer, String> customStationNames) {
+            this(stickId, controllerName, null, customStationNames);
+        }
+
+        public WeatherStatus(@Nullable String stickId, @Nullable String controllerName, @Nullable String city,
+                Map<Integer, String> customStationNames) {
             this.stickId = stickId;
             this.controllerName = controllerName;
+            this.city = city;
             this.customStationNames = Objects
                     .requireNonNull(Collections.unmodifiableMap(new LinkedHashMap<>(customStationNames)));
         }
@@ -922,6 +1471,10 @@ public class RainbirdClient {
 
         public @Nullable String getControllerName() {
             return controllerName;
+        }
+
+        public @Nullable String getCity() {
+            return city;
         }
 
         public Map<Integer, String> getCustomStationNames() {
@@ -950,20 +1503,32 @@ public class RainbirdClient {
 
     public static final class WifiStatus {
 
-        private final int rssi;
+        private final @Nullable Integer rssi;
         private final @Nullable String ssid;
         private final @Nullable String macAddress;
         private final @Nullable String firmwareVersion;
+        private final @Nullable String stickId;
 
         public WifiStatus(int rssi, @Nullable String ssid, @Nullable String macAddress,
                 @Nullable String firmwareVersion) {
+            this(Integer.valueOf(rssi), ssid, macAddress, firmwareVersion, null);
+        }
+
+        public WifiStatus(@Nullable Integer rssi, @Nullable String ssid, @Nullable String macAddress,
+                @Nullable String firmwareVersion) {
+            this(rssi, ssid, macAddress, firmwareVersion, null);
+        }
+
+        public WifiStatus(@Nullable Integer rssi, @Nullable String ssid, @Nullable String macAddress,
+                @Nullable String firmwareVersion, @Nullable String stickId) {
             this.rssi = rssi;
             this.ssid = ssid;
             this.macAddress = macAddress;
             this.firmwareVersion = firmwareVersion;
+            this.stickId = stickId;
         }
 
-        public int getRssi() {
+        public @Nullable Integer getRssi() {
             return rssi;
         }
 
@@ -978,21 +1543,32 @@ public class RainbirdClient {
         public @Nullable String getFirmwareVersion() {
             return firmwareVersion;
         }
+
+        public @Nullable String getStickId() {
+            return stickId;
+        }
     }
 
     public static final class CombinedState {
 
-        private final int delaySetting;
+        private final @Nullable Integer delaySetting;
         private final int sensorState;
         private final int irrigationState;
-        private final int seasonalAdjust;
+        private final @Nullable Integer seasonalAdjust;
         private final int remainingRuntime;
         private final int activeStation;
-        private final LocalDateTime controllerTime;
+        private final @Nullable LocalDateTime controllerTime;
 
         public CombinedState(int delaySetting, int sensorState, int irrigationState, int seasonalAdjust,
                 int remainingRuntime,
-                int activeStation, LocalDateTime controllerTime) {
+                int activeStation, @Nullable LocalDateTime controllerTime) {
+            this(Integer.valueOf(delaySetting), sensorState, irrigationState, Integer.valueOf(seasonalAdjust),
+                    remainingRuntime, activeStation, controllerTime);
+        }
+
+        public CombinedState(@Nullable Integer delaySetting, int sensorState, int irrigationState,
+                @Nullable Integer seasonalAdjust, int remainingRuntime, int activeStation,
+                @Nullable LocalDateTime controllerTime) {
             this.delaySetting = delaySetting;
             this.sensorState = sensorState;
             this.irrigationState = irrigationState;
@@ -1002,7 +1578,7 @@ public class RainbirdClient {
             this.controllerTime = controllerTime;
         }
 
-        public int getDelaySetting() {
+        public @Nullable Integer getDelaySetting() {
             return delaySetting;
         }
 
@@ -1014,7 +1590,7 @@ public class RainbirdClient {
             return irrigationState;
         }
 
-        public int getSeasonalAdjust() {
+        public @Nullable Integer getSeasonalAdjust() {
             return seasonalAdjust;
         }
 
@@ -1026,8 +1602,34 @@ public class RainbirdClient {
             return activeStation;
         }
 
-        public LocalDateTime getControllerTime() {
+        public @Nullable LocalDateTime getControllerTime() {
             return controllerTime;
+        }
+    }
+
+    public static final class HttpStatusException extends IOException {
+
+        private static final long serialVersionUID = 1L;
+        private final int statusCode;
+
+        public HttpStatusException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+    }
+
+    private static final class TlsSettings {
+
+        final @Nullable SSLSocketFactory socketFactory;
+        final @Nullable HostnameVerifier hostnameVerifier;
+
+        TlsSettings(@Nullable SSLSocketFactory socketFactory, @Nullable HostnameVerifier hostnameVerifier) {
+            this.socketFactory = socketFactory;
+            this.hostnameVerifier = hostnameVerifier;
         }
     }
 

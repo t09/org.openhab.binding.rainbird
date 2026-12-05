@@ -27,8 +27,10 @@ final class RainbirdJson {
     }
 
     public static Map<String, @Nullable Object> parseObject(String json) throws IOException {
+        Parser parser = new Parser(json);
         @Nullable
-        Object value = new Parser(json).parseValue();
+        Object value = parser.parseValue(0);
+        parser.ensureEndOfInput();
         if (!(value instanceof Map)) {
             throw new IOException("JSON document is not an object");
         }
@@ -130,6 +132,8 @@ final class RainbirdJson {
 
     private static final class Parser {
 
+        private static final int MAX_DEPTH = 64;
+
         private final String json;
         private int index = 0;
 
@@ -137,8 +141,18 @@ final class RainbirdJson {
             this.json = json;
         }
 
+        void ensureEndOfInput() throws IOException {
+            skipWhitespace();
+            if (index < json.length()) {
+                throw new IOException("Unexpected trailing content in JSON at position " + index);
+            }
+        }
+
         @Nullable
-        Object parseValue() throws IOException {
+        Object parseValue(int depth) throws IOException {
+            if (depth > MAX_DEPTH) {
+                throw new IOException("JSON nesting depth exceeded maximum of " + MAX_DEPTH);
+            }
             skipWhitespace();
             if (index >= json.length()) {
                 throw new IOException("Unexpected end of JSON input");
@@ -146,9 +160,9 @@ final class RainbirdJson {
             char c = json.charAt(index);
             switch (c) {
                 case '{':
-                    return parseObject();
+                    return parseObject(depth + 1);
                 case '[':
-                    return parseArray();
+                    return parseArray(depth + 1);
                 case '"':
                     return parseString();
                 case 't':
@@ -165,7 +179,10 @@ final class RainbirdJson {
             }
         }
 
-        private Map<String, @Nullable Object> parseObject() throws IOException {
+        private Map<String, @Nullable Object> parseObject(int depth) throws IOException {
+            if (depth > MAX_DEPTH) {
+                throw new IOException("JSON nesting depth exceeded maximum of " + MAX_DEPTH);
+            }
             expect('{');
             Map<String, @Nullable Object> result = new LinkedHashMap<>();
             skipWhitespace();
@@ -180,7 +197,7 @@ final class RainbirdJson {
                 expect(':');
                 skipWhitespace();
                 @Nullable
-                Object value = parseValue();
+                Object value = parseValue(depth);
                 result.put(key, value);
                 skipWhitespace();
                 if (peek('}')) {
@@ -192,7 +209,10 @@ final class RainbirdJson {
             return result;
         }
 
-        private List<@Nullable Object> parseArray() throws IOException {
+        private List<@Nullable Object> parseArray(int depth) throws IOException {
+            if (depth > MAX_DEPTH) {
+                throw new IOException("JSON nesting depth exceeded maximum of " + MAX_DEPTH);
+            }
             expect('[');
             List<@Nullable Object> result = new ArrayList<>();
             skipWhitespace();
@@ -202,7 +222,7 @@ final class RainbirdJson {
             }
             while (true) {
                 skipWhitespace();
-                result.add(parseValue());
+                result.add(parseValue(depth));
                 skipWhitespace();
                 if (peek(']')) {
                     index++;

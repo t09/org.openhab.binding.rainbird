@@ -18,13 +18,14 @@
                         <channel id="activeStation" typeId="activeStation" />
                         <channel id="lastPoll" typeId="lastPoll" />
                         <channel id="programSelector" typeId="programSelector" />
+                        <channel id="manualZoneSelector" typeId="manualZoneSelector" />
                 </channels>
 
                 <properties>
                         <property name="controller.model">Unknown</property>
                         <property name="controller.firmware">Unknown</property>
                         <property name="wifi.firmware">Unknown</property>
-                        <property name="controller.customStationName">Unknown</property>
+                        <property name="controller.city">Unknown</property>
                         <property name="controller.zipCode">Unknown</property>
                         <property name="controller.country">Unknown</property>
                 </properties>
@@ -48,16 +49,34 @@
                                 <context>password</context>
                                 <advanced>false</advanced>
                         </parameter>
+                        <parameter name="allowSelfSignedCertificates" type="boolean">
+                                <label>@text/config.rainbird.bridge.allowSelfSignedCertificates.label</label>
+                                <description>@text/config.rainbird.bridge.allowSelfSignedCertificates.description</description>
+                                <default>true</default>
+                                <advanced>false</advanced>
+                        </parameter>
+                        <parameter name="sslCertificateFingerprint" type="text" required="false" readOnly="true">
+                                <label>@text/config.rainbird.bridge.sslCertificateFingerprint.label</label>
+                                <description>@text/config.rainbird.bridge.sslCertificateFingerprint.description</description>
+                                <context>password</context>
+                                <advanced>true</advanced>
+                        </parameter>
                         <parameter name="refresh" type="integer" min="5" unit="s">
                                 <label>@text/config.rainbird.bridge.refresh.label</label>
                                 <description>@text/config.rainbird.bridge.refresh.description</description>
                                 <default>30</default>
                                 <advanced>true</advanced>
                         </parameter>
+                        <parameter name="countdownInterval" type="integer" min="0" max="60" unit="s">
+                                <label>@text/config.rainbird.bridge.countdownInterval.label</label>
+                                <description>@text/config.rainbird.bridge.countdownInterval.description</description>
+                                <default>1</default>
+                                <advanced>true</advanced>
+                        </parameter>
                         <parameter name="timeout" type="integer" min="1000" unit="ms">
                                 <label>@text/config.rainbird.bridge.timeout.label</label>
                                 <description>@text/config.rainbird.bridge.timeout.description</description>
-                                <default>5000</default>
+                                <default>15000</default>
                                 <advanced>true</advanced>
                         </parameter>
                         <parameter name="deviceId" type="text" required="false">

@@ -2,13 +2,23 @@ package org.openhab.binding.rainbird.internal.net;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -68,6 +78,52 @@ class RainbirdPayloadCoderTest {
             assertEquals(decoded, roundTrip, "Round-trip encode/decode mismatch for " + key);
             assertNotEquals(hex, bytesToHex(reencoded), "Encoded payload should use unique IV for " + key);
         }
+    }
+
+    @Test
+    void corruptedChecksumIsRejected() throws IOException {
+        RainbirdPayloadCoder coder = new RainbirdPayloadCoder("testpass");
+        byte[] encoded = coder.encode(Map.of("result", Map.of("data", "0139")));
+        encoded[0] ^= 1;
+        assertThrows(IOException.class, () -> coder.decode(encoded));
+    }
+
+    @Test
+    void rawDecryptedChecksumFromLnk2IsAccepted() throws Exception {
+        String password = "lnk2password";
+        String json = "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"data\":\"0139\"}}";
+        byte[] rawBytes = json.getBytes(StandardCharsets.UTF_8);
+        int paddedLen = ((rawBytes.length + 15) / 16) * 16;
+        byte[] padded = Arrays.copyOf(rawBytes, paddedLen); // zero-padded like RBEncryptionUtility
+
+        byte[] key = MessageDigest.getInstance("SHA-256").digest(password.getBytes(StandardCharsets.UTF_8));
+        byte[] rawHash = MessageDigest.getInstance("SHA-256").digest(padded);
+        byte[] iv = new byte[16];
+        new SecureRandom().nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
+        byte[] encrypted = cipher.doFinal(padded);
+
+        ByteBuffer buf = ByteBuffer.allocate(rawHash.length + iv.length + encrypted.length);
+        buf.put(rawHash).put(iv).put(encrypted);
+
+        RainbirdPayloadCoder coder = new RainbirdPayloadCoder(password);
+        Map<String, @Nullable Object> decoded = coder.decode(buf.array());
+        assertEquals(7, decoded.get("id"));
+    }
+
+    @Test
+    void trailingJsonContentAndExcessiveDepthAreRejected() {
+        assertThrows(IOException.class, () -> RainbirdJson.parseObject("{\"id\":1} trailing"));
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 80; i++) {
+            deep.append("{\"a\":");
+        }
+        deep.append("1");
+        for (int i = 0; i < 80; i++) {
+            deep.append("}");
+        }
+        assertThrows(IOException.class, () -> RainbirdJson.parseObject(deep.toString()));
     }
 
     private static byte[] hexToBytes(String hex) {
