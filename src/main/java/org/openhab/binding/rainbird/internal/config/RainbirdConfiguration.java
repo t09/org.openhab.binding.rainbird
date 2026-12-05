@@ -9,6 +9,11 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 public class RainbirdConfiguration {
 
     /**
+     * Explicit URL scheme ({@code http} or {@code https}) if specified, otherwise empty.
+     */
+    public String scheme = "";
+
+    /**
      * Host name or IP address of the Rain Bird controller.
      */
     public String host = "";
@@ -16,7 +21,7 @@ public class RainbirdConfiguration {
     /**
      * TCP port used to connect to the controller.
      */
-    public int port = 80;
+    public int port = 443;
 
     /**
      * Base path of the controller endpoint. Defaults to {@code /stick}.
@@ -26,7 +31,7 @@ public class RainbirdConfiguration {
     /**
      * Request timeout in milliseconds.
      */
-    public int timeoutMillis = 5000;
+    public int timeoutMillis = 15000;
 
     /**
      * Selected controller model.
@@ -44,8 +49,22 @@ public class RainbirdConfiguration {
     public int pollingInterval = 30;
 
     /**
-     * Cloud support is intentionally disabled for the first iteration. The UI shows the
-     * flag but keeps it immutable.
+     * Local countdown update interval in seconds for {@code zoneRemainingX} (0 disables intermediate ticks).
+     */
+    public int countdownIntervalSeconds = 1;
+
+    /**
+     * Allow self-signed TLS certificates for local HTTPS stick communication.
+     */
+    public boolean allowSelfSignedCertificates = false;
+
+    /**
+     * Optional SHA-256 certificate fingerprint (hex) for pinning local HTTPS sticks.
+     */
+    public String sslCertificateFingerprint = "";
+
+    /**
+     * Optional Rain Bird cloud metadata lookup (disabled by default for local-only operation).
      */
     public boolean cloudMode = false;
 }

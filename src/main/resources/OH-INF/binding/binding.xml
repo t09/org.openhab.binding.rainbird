@@ -3,8 +3,8 @@
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="rainbird"
         xsi:schemaLocation="https://openhab.org/schemas/binding/v1.0.0 https://openhab.org/schemas/binding-1.0.0.xsd">
 
-        <name>Rain Bird Irrigation</name>
-        <description>Controls Rain Bird irrigation controllers via the local Wi-Fi module.</description>
+        <name>@text/binding.rainbird.name</name>
+        <description>@text/binding.rainbird.description</description>
         <author>openHAB Community</author>
 
 </binding:binding>

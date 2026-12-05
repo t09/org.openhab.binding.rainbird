@@ -9,9 +9,9 @@
                 <description>@text/channel-type.rainbird.networkUp.description</description>
                 <category>Network</category>
                 <tags>
-                        <tag>Control</tag>
+                        <tag>Status</tag>
                 </tags>
-                <state readOnly="false"/>
+                <state readOnly="true"/>
         </channel-type>
 
 
@@ -100,12 +100,7 @@
                 <label>@text/channel-type.rainbird.activeStation.label</label>
                 <description>@text/channel-type.rainbird.activeStation.description</description>
                 <category>Number</category>
-                <state readOnly="true" pattern="%.0f">
-                   <options>
-                      <option value="0">AUS</option>
-                      <option value="1">EIN</option>
-                   </options>
-                </state>
+                <state readOnly="true" pattern="%.0f"/>
         </channel-type>
 
         <channel-type id="lastPoll">
@@ -123,10 +118,11 @@
                 <category>Control</category>
                 <state>
                         <options>
-                                <option value="A">Program A</option>
-                                <option value="B">Program B</option>
-                                <option value="C">Program C</option>
-                                <option value="STOP">Stop All Programs</option>
+                                <option value="A">@text/channel-type.rainbird.programSelector.option.A</option>
+                                <option value="B">@text/channel-type.rainbird.programSelector.option.B</option>
+                                <option value="C">@text/channel-type.rainbird.programSelector.option.C</option>
+                                <option value="D">@text/channel-type.rainbird.programSelector.option.D</option>
+                                <option value="STOP">@text/channel-type.rainbird.programSelector.option.STOP</option>
                         </options>
                 </state>
         </channel-type>
@@ -152,9 +148,9 @@
         <channel-type id="zoneDuration">
                 <item-type>Number</item-type>
                 <label>@text/channel-type.rainbird.zoneDuration.label</label>
-                <description>Requested manual watering duration for this zone in seconds.</description>
+                <description>@text/channel-type.rainbird.zoneDuration.description</description>
                 <category>Time</category>
-                                <tags>
+                <tags>
                         <tag>Control</tag>
                 </tags>
                 <state readOnly="false" min="60" max="5940" step="60" pattern="%d s"/>
@@ -163,35 +159,12 @@
         <channel-type id="zoneRemaining">
                 <item-type>Number</item-type>
                 <label>@text/channel-type.rainbird.zoneRemaining.label</label>
-                <description>Remaining manual watering duration for this zone in seconds.</description>
+                <description>@text/channel-type.rainbird.zoneRemaining.description</description>
                 <category>Time</category>
-                                <tags>
+                <tags>
                         <tag>Status</tag>
                 </tags>
                 <state readOnly="true" pattern="%d s"/>
-        </channel-type>
-
-        <channel-type id="switch">
-                <item-type>Switch</item-type>
-                <label>@text/channel-type.rainbird.switch.label</label>
-                <description>@text/channel-type.rainbird.switch.description</description>
-                <category>Switch</category>
-        </channel-type>
-
-        <channel-type id="remainingTime">
-                <item-type>Number:Time</item-type>
-                <label>@text/channel-type.rainbird.remainingTime.label</label>
-                <description>@text/channel-type.rainbird.remainingTime.description</description>
-                <category>Time</category>
-                <state readOnly="true" pattern="%.0f s"/>
-        </channel-type>
-
-        <channel-type id="flow">
-                <item-type>Number:FlowRate</item-type>
-                <label>@text/channel-type.rainbird.flow.label</label>
-                <description>@text/channel-type.rainbird.flow.description</description>
-                <category>Flow</category>
-                <state readOnly="true"/>
         </channel-type>
 
 </thing:thing-descriptions>

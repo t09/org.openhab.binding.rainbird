@@ -1,5 +1,6 @@
 package org.openhab.binding.rainbird.internal.net;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,7 +27,7 @@ final class RainbirdScheduleParser {
         this.activeZones = activeZones;
     }
 
-    public void accept(String data) {
+    public void accept(String data) throws IOException {
         if (data.length() < 2) {
             return;
         }
@@ -47,33 +48,34 @@ final class RainbirdScheduleParser {
         return Collections.unmodifiableList(summaries);
     }
 
-    private void handleRetrieveSchedule(String data) {
+    private void handleRetrieveSchedule(String data) throws IOException {
         if (data.length() < 6) {
             return;
         }
-        int subcommand = Integer.parseInt(data.substring(4, 6), 16);
+        int subcommand = parseHex(data, 4, 2, "schedule subcommand");
         if (subcommand == 0) {
             // Controller info (rain delay etc) is not exposed as a summary yet.
             return;
         }
-        if ((subcommand & 16) == 16) {
+        if ((subcommand & 0x80) != 0) {
+            handleZoneDurations(subcommand & 0x7F, data.substring(6));
+            return;
+        }
+        if ((subcommand & 0xF0) == 0x60) {
+            handleProgramStart(subcommand & 0x0F, data.substring(6));
+            return;
+        }
+        if ((subcommand & 0xF0) == 0x10) {
             // Program metadata (frequency, period) is not exposed currently.
             return;
-        }
-        if ((subcommand & 96) == 96) {
-            handleProgramStart(subcommand & ~96, data.substring(6));
-            return;
-        }
-        if ((subcommand & 128) == 128) {
-            handleZoneDurations(subcommand & ~128, data.substring(6));
         }
     }
 
     @SuppressWarnings("null")
-    private void handleProgramStart(int programIndex, String rest) {
+    private void handleProgramStart(int programIndex, String rest) throws IOException {
         Program program = programs.computeIfAbsent(programIndex, Program::new);
         for (int i = 0; i + 4 <= rest.length(); i += 4) {
-            int value = Integer.parseInt(rest.substring(i, i + 4), 16);
+            int value = parseHex(rest, i, 4, "program start time");
             if (value >= 65535) {
                 continue;
             }
@@ -84,11 +86,11 @@ final class RainbirdScheduleParser {
     }
 
     @SuppressWarnings("null")
-    private void handleZoneDurations(int zonePage, String rest) {
+    private void handleZoneDurations(int zonePage, String rest) throws IOException {
         int zoneBase = zonePage * 2;
         List<Integer> durations = new ArrayList<>();
         for (int i = 0; i + 4 <= rest.length(); i += 4) {
-            durations.add(Integer.parseInt(rest.substring(i, i + 4), 16));
+            durations.add(parseHex(rest, i, 4, "zone duration"));
         }
         int entriesPerZone = durations.size() / 2;
         if (entriesPerZone == 0) {
@@ -111,6 +113,19 @@ final class RainbirdScheduleParser {
                 Program current = programs.computeIfAbsent(programIndex, Program::new);
                 current.zoneDurations.put(zoneNumber, duration);
             }
+        }
+    }
+
+    private static int parseHex(String data, int start, int length, String fieldName) throws IOException {
+        int end = start + length;
+        if (start < 0 || end > data.length()) {
+            throw new IOException("Truncated hex field '" + fieldName + "' in schedule response");
+        }
+        String segment = data.substring(start, end);
+        try {
+            return Integer.parseInt(segment, 16);
+        } catch (NumberFormatException e) {
+            throw new IOException("Invalid hex value '" + segment + "' for " + fieldName + " in schedule response", e);
         }
     }
 

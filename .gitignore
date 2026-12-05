@@ -1,0 +1,9 @@
+target/
+MAVEN_TOOLS/
+rainbird_iq4/
+SPECS.md
+.classpath
+.project
+.settings/
+*.iml
+.idea/
